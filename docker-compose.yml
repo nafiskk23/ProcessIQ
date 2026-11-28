@@ -1,0 +1,28 @@
+# Start everything:   docker compose up --build
+# First time only, pull the models into the Ollama container:
+#   docker compose exec ollama ollama pull llama3.2
+#   docker compose exec ollama ollama pull nomic-embed-text
+# Then open http://localhost:8501
+services:
+  ollama:
+    image: ollama/ollama
+    volumes:
+      - ollama_models:/root/.ollama
+    ports:
+      - "11434:11434"
+
+  app:
+    build: .
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./docs:/app/docs
+      - ./data:/app/data
+      - ./storage:/app/storage
+    depends_on:
+      - ollama
+
+volumes:
+  ollama_models:

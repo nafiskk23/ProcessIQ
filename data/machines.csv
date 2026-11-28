@@ -1,0 +1,4 @@
+machine_id,name,power_kw,units_per_hour,max_hours
+M1,Press 1 (PX-200),45,25,18
+M2,Press 2 (PX-200),50,28,18
+M3,Press 3 (PX-300),60,35,18
