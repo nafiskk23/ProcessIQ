@@ -34,6 +34,34 @@ def load_prices(path=None) -> pd.DataFrame:
     return pd.read_csv(path or config.DATA_DIR / "prices.csv")
 
 
+def validate_plant(machines: pd.DataFrame, prices: pd.DataFrame) -> list[str]:
+    """Check user-edited plant data. Returns a list of problems (empty = OK)."""
+    problems = []
+    need = ["machine_id", "name", "power_kw", "units_per_hour", "max_hours"]
+    if list(machines.columns[:5]) != need:
+        problems.append(f"Machine table needs columns {need}.")
+        return problems
+    m = machines.dropna(how="all")
+    if m.empty:
+        problems.append("Add at least one machine.")
+    if m["machine_id"].isna().any() or (m["machine_id"].astype(str).str.strip() == "").any():
+        problems.append("Every machine needs a machine_id.")
+    if m["machine_id"].duplicated().any():
+        problems.append("machine_id values must be unique.")
+    for col in ["power_kw", "units_per_hour", "max_hours"]:
+        vals = pd.to_numeric(m[col], errors="coerce")
+        if vals.isna().any() or (vals < 0).any():
+            problems.append(f"'{col}' must be a number of 0 or more for every machine.")
+    if (pd.to_numeric(m["max_hours"], errors="coerce") > 24).any():
+        problems.append("max_hours can't be more than 24.")
+    if len(prices) != HOURS or sorted(prices["hour"]) != list(range(HOURS)):
+        problems.append("The price table must have exactly one row for each hour 0-23.")
+    p = pd.to_numeric(prices["price_per_kwh"], errors="coerce")
+    if p.isna().any() or (p < 0).any():
+        problems.append("Every hour needs a price of 0 or more.")
+    return problems
+
+
 @dataclass
 class ScheduleResult:
     ok: bool                      # did the solver find a plan?

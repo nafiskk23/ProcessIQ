@@ -53,7 +53,11 @@ def show_sources(sources):
 
 
 machines, prices = get_machines(), get_prices()
-names = dict(zip(machines["machine_id"], machines["name"]))
+_names = dict(zip(machines["machine_id"], machines["name"]))
+
+
+def mname(mid):
+    return _names.get(mid, mid)
 
 # ---------- Sidebar: system status ----------
 with st.sidebar:
@@ -67,12 +71,40 @@ with st.sidebar:
     else:
         st.error("Ollama isn't running. Start the Ollama app, then refresh.")
     st.divider()
-    st.write(f"📄 Documents folder: `docs/` ({len(list(config.DOCS_DIR.glob('*')))} files)")
-    if st.button("Rebuild document index", help="Run after adding or changing documents"):
+    st.subheader("📄 Manuals & SOPs")
+    doc_files = sorted(p.name for p in config.DOCS_DIR.iterdir() if p.is_file())
+    with st.expander(f"{len(doc_files)} documents loaded"):
+        for name in doc_files:
+            st.caption(name)
+    new_docs = st.file_uploader("Add your own (PDF, Word, TXT, MD)", type=["pdf", "docx", "txt", "md"],
+                                accept_multiple_files=True, key="doc_upload")
+    if new_docs and st.button("Add to knowledge base", type="primary"):
+        for f in new_docs:
+            (config.DOCS_DIR / f.name).write_bytes(f.getbuffer())   # save into docs/
+        with st.spinner(f"Reading and indexing {len(new_docs)} new file(s)..."):
+            _, n = rag.build_index()
+        get_index.clear()
+        st.success(f"Added. Index now covers {n} pages/sections.")
+    if st.button("Rebuild document index", help="Use after adding or deleting files in docs/ by hand"):
         with st.spinner("Reading and embedding documents..."):
             _, n = rag.build_index()
         get_index.clear()
-        st.success(f"Indexed {n} pages.")
+        st.success(f"Indexed {n} pages/sections.")
+    st.divider()
+    st.subheader("📈 Sensor data")
+    sensor_file = st.file_uploader("Upload a sensor CSV (timestamp, machine_id, sensor columns)",
+                                   type="csv", key="sensor_upload")
+    sensor_df, sensor_error = get_sensor_data(), None
+    if sensor_file:
+        try:
+            sensor_df = spc.validate_sensor_df(pd.read_csv(sensor_file))
+            st.caption(f"Using {sensor_file.name}: {len(sensor_df):,} rows, "
+                       f"{sensor_df['machine_id'].nunique()} machines")
+        except ValueError as e:
+            sensor_error = str(e)
+            st.error(f"{e} Using the sample data instead.")
+    else:
+        st.caption("Using the sample data (Press 3 fault at 02:15).")
     st.divider()
     solver_choice = st.radio("Optimization solver", ["Python (SciPy)", "MATLAB (intlinprog)"],
                              disabled=not matlab_bridge.available(),
@@ -83,7 +115,11 @@ with st.sidebar:
     elif SOLVER == "matlab":
         st.caption("First MATLAB solve takes ~20 s while MATLAB starts.")
     st.divider()
-    st.caption(f"Target: {config.PRODUCTION_TARGET} units/day · Power cap: {config.POWER_CAP_KW} kW")
+    st.subheader("🏭 Plant settings")
+    TARGET = st.number_input("Daily production target (parts)", 50, 100_000,
+                             config.PRODUCTION_TARGET, 50)
+    CAP = st.number_input("Plant power cap (kW)", 10, 100_000, config.POWER_CAP_KW, 5)
+    st.caption("Edit machines and electricity prices on the ⚡ Energy Schedule tab.")
     st.caption("🔒 100% local — no data leaves this computer.")
 
 tab_down, tab_ask, tab_spc, tab_sched = st.tabs(
@@ -94,14 +130,20 @@ tab_down, tab_ask, tab_spc, tab_sched = st.tabs(
 # =====================================================================
 with tab_down:
     st.header("Machine down → diagnose → reschedule")
-    results = spc.check_all(get_sensor_data())
+    sensor_cols = [c for c in sensor_df.columns if c not in ("timestamp", "machine_id")]
+    results = spc.check_all(sensor_df, sensor_cols)
     problem = spc.first_problem(results)
 
     if problem:
-        st.error(f"**Step 1 · Detected:** {names[problem.machine_id]} — "
+        st.error(f"**Step 1 · Detected:** {mname(problem.machine_id)} — "
                  f"{sensor_label(problem.sensor)} out of control since "
                  f"**{problem.first_signal_time:%H:%M}** ({problem.rule}).")
-        default_machine, default_hour = problem.machine_id, problem.first_signal_time.hour
+        default_hour = problem.first_signal_time.hour
+        default_machine = (problem.machine_id if problem.machine_id in set(machines["machine_id"])
+                           else machines["machine_id"].iloc[0])
+        if problem.machine_id not in set(machines["machine_id"]):
+            st.warning(f"Machine '{problem.machine_id}' from the sensor file isn't in the machine "
+                       "list. Add it on the ⚡ Energy Schedule tab so it can be rescheduled.")
     else:
         st.success("All machines in statistical control. You can still simulate a breakdown below.")
         default_machine, default_hour = machines["machine_id"].iloc[0], 8
@@ -109,7 +151,7 @@ with tab_down:
     c1, c2, c3, c4 = st.columns(4)
     ids = list(machines["machine_id"])
     machine = c1.selectbox("Machine", ids, index=ids.index(default_machine),
-                           format_func=lambda m: names[m])
+                           format_func=lambda m: mname(m))
     alarm = c2.text_input("Alarm code on HMI", "E-47")
     start = c3.number_input("Down from hour", 0, 23, default_hour)
     repair = c4.number_input("Repair time (hours)", 1, 24, 4,
@@ -121,7 +163,7 @@ with tab_down:
         if problem and problem.machine_id == machine:
             sensor_note = (f" Its {sensor_label(problem.sensor)} has been rising above "
                            f"normal control limits since {problem.first_signal_time:%H:%M}.")
-        question = (f"{names[machine]} is showing alarm {alarm}.{sensor_note} What is the most "
+        question = (f"{mname(machine)} is showing alarm {alarm}.{sensor_note} What is the most "
                     f"likely cause, what are the corrective steps, and what is the estimated repair time?")
         with st.spinner("Step 2 · Searching the manuals (this can take a minute on CPU)..."):
             try:
@@ -130,9 +172,9 @@ with tab_down:
                 diagnosis = rag.Answer(f"⚠️ Couldn't reach the local AI ({e}). "
                                        "Scheduling still works below.", [])
         with st.spinner("Step 3 · Re-optimizing the schedule..."):
-            normal = scheduler.optimize(solver=SOLVER)
-            new = scheduler.optimize(downtime=downtime, solver=SOLVER)
-            naive = scheduler.baseline(downtime=downtime)
+            normal = scheduler.optimize(target=TARGET, power_cap=CAP, solver=SOLVER)
+            new = scheduler.optimize(target=TARGET, power_cap=CAP, downtime=downtime, solver=SOLVER)
+            naive = scheduler.baseline(target=TARGET, power_cap=CAP, downtime=downtime)
         st.session_state["down"] = dict(diagnosis=diagnosis, normal=normal, new=new,
                                         naive=naive, downtime=downtime, machine=machine,
                                         alarm=alarm, explanation=None)
@@ -150,7 +192,7 @@ with tab_down:
             st.error(new.message + " Try a shorter repair time or a lower target.")
         else:
             m1, m2, m3 = st.columns(3)
-            m1.metric("Units produced", f"{new.units:.0f}", f"target {config.PRODUCTION_TARGET}",
+            m1.metric("Parts produced", f"{new.units:.0f}", f"target {TARGET}",
                       delta_color="off")
             m2.metric("Energy cost (new plan)", money(new.cost),
                       f"{money(new.cost - normal.cost)} vs normal day", delta_color="inverse")
@@ -158,17 +200,17 @@ with tab_down:
                       f"{(naive.cost - new.cost) / naive.cost * 100:.1f}%")
             st.caption(new.message)
             st.pyplot(plots.gantt(new.plan, prices, machines, d["downtime"],
-                                  title=f"New plan with {names[d['machine']]} down"))
+                                  title=f"New plan with {mname(d['machine'])} down"))
 
             st.subheader("Step 4 · Shift lead summary")
             s, e = d["downtime"][d["machine"]]
             facts = {
-                "Machine": names[d["machine"]],
+                "Machine": mname(d["machine"]),
                 "Alarm code": d["alarm"],
                 "Problem detected at": (f"{problem.first_signal_time:%H:%M}"
                                         if problem and problem.machine_id == d["machine"] else "n/a"),
                 "Planned downtime": f"{s:02d}:00 to {min(e, 24):02d}:00",
-                "Production target (parts)": f"{config.PRODUCTION_TARGET} parts",
+                "Production target (parts)": f"{TARGET} parts",
                 "Parts produced (new plan)": f"{new.units:.0f} parts",
                 "Electricity cost (new plan)": money(new.cost),
                 "Electricity used (new plan)": f"{new.energy_kwh:,.0f} kWh",
@@ -221,12 +263,10 @@ with tab_ask:
 # =====================================================================
 with tab_spc:
     st.header("Line health — statistical process control")
-    st.caption("X-bar charts on 15-minute averages. Limits come from the first 2 hours "
-               "(healthy baseline). A signal = 2 averages in a row outside the limits.")
-    uploaded = st.file_uploader("Optional: upload your own sensor CSV "
-                                "(columns: timestamp, machine_id, then sensor columns)", type="csv")
-    df = pd.read_csv(uploaded, parse_dates=["timestamp"]) if uploaded else get_sensor_data()
-    sensors = [c for c in df.columns if c not in ("timestamp", "machine_id")]
+    st.caption("X-bar charts on 15-minute averages. Limits come from the start of the data "
+               "(first 2 hours, assumed healthy). A signal = 2 averages in a row outside the limits.")
+    st.caption("Upload your own sensor CSV in the sidebar.")
+    df, sensors = sensor_df, sensor_cols
     res = spc.check_all(df, sensors=sensors)
     table = spc.summary_table(res)
     st.dataframe(table.style.apply(
@@ -242,13 +282,11 @@ with tab_spc:
 # =====================================================================
 with tab_sched:
     st.header("Energy-optimized production schedule")
-    c1, c2 = st.columns(2)
-    target = c1.slider("Daily production target (units)", 300, 1400, config.PRODUCTION_TARGET, 50)
-    cap = c2.slider("Plant power cap (kW)", 60, 160, config.POWER_CAP_KW, 5)
-    out = scheduler.compare(target=target, power_cap=cap, solver=SOLVER)
+    st.caption(f"Target {TARGET} parts/day · power cap {CAP} kW (change these in the sidebar)")
+    out = scheduler.compare(target=TARGET, power_cap=CAP, solver=SOLVER)
     opt, base = out["optimized"], out["baseline"]
     if not opt.ok:
-        st.error(opt.message)
+        st.error(opt.message + " Lower the target, raise the power cap, or add machine hours below.")
     else:
         m1, m2, m3 = st.columns(3)
         m1.metric("Optimized cost", money(opt.cost))
@@ -259,6 +297,30 @@ with tab_sched:
         with st.expander("Compare with the unoptimized schedule"):
             st.pyplot(plots.gantt(base.plan, prices, machines, title="Unoptimized schedule"))
         st.pyplot(plots.cost_bars(["Unoptimized", "Optimized"], [base.cost, opt.cost]))
-    with st.expander("Machines and electricity prices (edit data/machines.csv and data/prices.csv)"):
-        st.dataframe(machines, hide_index=True)
-        st.dataframe(prices, hide_index=True)
+    st.subheader("Your plant")
+    if st.session_state.pop("plant_saved", False):
+        st.success("Saved. Every tab now uses your plant data.")
+    st.caption("Edit cells, add or delete rows, then click Save. "
+               "Machine IDs must match the machine_id column in your sensor CSV.")
+    e1, e2 = st.columns([3, 2])
+    new_machines = e1.data_editor(machines, num_rows="dynamic", hide_index=True, key="edit_machines",
+                                  column_config={
+                                      "power_kw": st.column_config.NumberColumn("Power (kW)", min_value=0),
+                                      "units_per_hour": st.column_config.NumberColumn("Parts/hour", min_value=0),
+                                      "max_hours": st.column_config.NumberColumn("Max hours/day", min_value=0, max_value=24)})
+    new_prices = e2.data_editor(prices, hide_index=True, key="edit_prices", disabled=["hour"],
+                                column_config={
+                                    "tier": st.column_config.SelectboxColumn(
+                                        "Tier", options=["off-peak", "mid-peak", "peak"]),
+                                    "price_per_kwh": st.column_config.NumberColumn("$/kWh", min_value=0, format="%.3f")})
+    if st.button("Save plant data", type="primary"):
+        problems = scheduler.validate_plant(new_machines, new_prices)
+        if problems:
+            for msg in problems:
+                st.error(msg)
+        else:
+            new_machines.to_csv(config.DATA_DIR / "machines.csv", index=False)
+            new_prices.to_csv(config.DATA_DIR / "prices.csv", index=False)
+            get_machines.clear(); get_prices.clear()
+            st.session_state["plant_saved"] = True
+            st.rerun()

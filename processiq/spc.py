@@ -9,7 +9,8 @@ We use an X-bar control chart, a standard IE/quality tool:
   4. Readings are grouped into 15-minute SUBGROUPS and averaged. Averaging cancels
      random noise, so real shifts stand out and false alarms drop.
      The average of n readings has sigma / sqrt(n) noise, so the
-     control limits are: center +/- 3 * sigma / sqrt(n).
+     control limits are: center +/- 3 * sigma / sqrt(n), where n is however many
+     readings fall in 15 minutes for this data (15 for 1-minute data).
 Then we scan the subgroup averages for a CONFIRMED signal:
   2 averages in a row outside the 3-sigma limits, on the same side.
 A single point outside the limits happens by pure chance about 1 time in 370;
@@ -27,12 +28,28 @@ from . import config
 D2 = 1.128          # statistical constant for moving ranges of 2 points
 CONFIRM = 2         # consecutive out-of-limit averages needed to raise a signal
 SUBGROUP = "15min"  # subgroup size in time
-SUBGROUP_N = 15     # readings per subgroup (1-minute data)
+
+
+def validate_sensor_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Clean an uploaded sensor table, or raise ValueError with a readable message."""
+    if "timestamp" not in df.columns or "machine_id" not in df.columns:
+        raise ValueError("The CSV needs 'timestamp' and 'machine_id' columns.")
+    df = df.copy()
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    df = df.dropna(subset=["timestamp"])
+    df["machine_id"] = df["machine_id"].astype(str)
+    sensors = [c for c in df.columns if c not in ("timestamp", "machine_id")]
+    for c in sensors:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    sensors = [c for c in sensors if df[c].notna().sum() > 0]
+    if not sensors:
+        raise ValueError("No numeric sensor columns found.")
+    df = df[["timestamp", "machine_id"] + sensors]
+    return df.sort_values(["machine_id", "timestamp"]).reset_index(drop=True)
 
 
 def load_sensor_data(path=None) -> pd.DataFrame:
-    df = pd.read_csv(path or config.DATA_DIR / "sensor_data.csv", parse_dates=["timestamp"])
-    return df.sort_values(["machine_id", "timestamp"]).reset_index(drop=True)
+    return validate_sensor_df(pd.read_csv(path or config.DATA_DIR / "sensor_data.csv"))
 
 
 @dataclass
@@ -51,8 +68,14 @@ class SPCResult:
 
 def check_machine(df: pd.DataFrame, machine_id: str, sensor: str,
                   baseline_n: int | None = None) -> SPCResult:
-    raw = df[df["machine_id"] == machine_id].set_index("timestamp")[sensor]
-    n = baseline_n or config.SPC_BASELINE_POINTS
+    raw = df[df["machine_id"] == machine_id].set_index("timestamp")[sensor].dropna()
+    if len(raw) < 6:   # too little data to judge -> report as in control, with no chart
+        nan = float("nan")
+        return SPCResult(machine_id, sensor, nan, nan, nan, True, None,
+                         "Not enough data", raw, raw)
+    # Baseline = first 2 hours' worth of readings, but never more than a third of the data
+    # (so uploaded files with fewer or slower readings still work).
+    n = min(baseline_n or config.SPC_BASELINE_POINTS, max(len(raw) // 3, 2))
 
     # --- Steps 1-3: baseline statistics from the first n raw readings ---
     base = raw.iloc[:n].to_numpy()
@@ -60,8 +83,10 @@ def check_machine(df: pd.DataFrame, machine_id: str, sensor: str,
     sigma = np.abs(np.diff(base)).mean() / D2
 
     # --- Step 4: subgroup averages and limits ---
-    means = raw.resample(SUBGROUP).mean()
-    half_width = 3 * sigma / np.sqrt(SUBGROUP_N)
+    means = raw.resample(SUBGROUP).mean().dropna()
+    counts = raw.resample(SUBGROUP).count()
+    per_group = max(float(counts[counts > 0].median()), 1.0)   # readings per 15 min in THIS data
+    half_width = 3 * sigma / np.sqrt(per_group)
     ucl, lcl = center + half_width, center - half_width
 
     # Only judge subgroups AFTER the baseline period.
