@@ -12,6 +12,7 @@ Everything runs on your own computer through Ollama. No data leaves the machine.
 
 <!-- Add screenshots to assets/screenshots/ (NOT docs/, which the AI indexes) -->
 ![Machine Down workflow](assets/screenshots/machine-down.png)
+![Re-optimized schedule](assets/screenshots/schedule.png)
 
 | Layer | Tools |
 |---|---|
